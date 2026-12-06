@@ -7,6 +7,14 @@ const userSchema = mongoose.Schema({
     googleId: { type: String, default: null },
     avatar: { type: String, default: null },
     balance: { type: Number, default: 0 },
+
+    // Money held in escrow for this user (earned but not yet released). Not withdrawable.
+    pendingBalance: { type: Number, default: 0 },
+
+    // Paid the one-time activation fee (unlocks freelance, earn, ads)
+    isActivated: { type: Boolean, default: false },
+    activatedAt: { type: Date, default: null },
+
     isAdmin: { type: Boolean, default: false },
     passwordResetToken: { type: String, default: null },
     passwordResetExpires: { type: Date, default: null },

@@ -12,6 +12,7 @@ const express = require('express');
 const cors = require('cors');
 const connectDB = require('./config/db');
 const { startOrderCron } = require('./utils/orderCron');
+const { startPaymentReconcileJob } = require('./services/paymentReconcileJob');
 
 const authRoutes           = require('./routes/authRoutes');
 const walletRoutes         = require('./routes/walletRoutes');
@@ -33,14 +34,20 @@ connectDB().then(() => {
     startOrderCron();
     startAutoRefundJob();
     startSMMStatusJob();
+    startPaymentReconcileJob();
 }).catch((err) => {
     console.error('DB connection failed:', err.message);
     process.exit(1);
 });
 
-const app = express();
 
-app.use(cors({ origin: '*' }));
+
+const app = express();
+app.set('trust proxy', 2);
+
+app.use(cors({
+  origin: ['https://vconnecthub.com', 'https://www.vconnecthub.com']
+}));
 app.use(helmet());
 
 // Higher limit for SMS polling — frontend checks every 10s per active order
@@ -59,7 +66,10 @@ app.use('/api/users/login', rateLimit({
 // Global rate limiter
 app.use(rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 500,   
+    max: 500,
+    skip: (req) =>
+        req.path.startsWith('/api/wallet/webhook/') ||
+        req.path.startsWith('/api/numbers/check'),
     message: { message: 'Too many requests, please try again later' }
 }));
 
@@ -67,6 +77,7 @@ app.use(rateLimit({
 
 app.use('/api/wallet/webhook/paystack', express.raw({ type: 'application/json' }));
 app.use('/api/wallet/webhook/korapay', express.raw({ type: 'application/json' }));
+app.use('/api/wallet/webhook/bachs', express.raw({ type: 'application/json' }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
