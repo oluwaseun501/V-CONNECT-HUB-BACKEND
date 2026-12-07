@@ -13,9 +13,11 @@ const cors = require('cors');
 const connectDB = require('./config/db');
 const { startOrderCron } = require('./utils/orderCron');
 const { startPaymentReconcileJob } = require('./services/paymentReconcileJob');
+const { startBillsReconcileJob } = require('./services/billsReconcileJob');
 
 const authRoutes           = require('./routes/authRoutes');
 const walletRoutes         = require('./routes/walletRoutes');
+const billsRoutes          = require('./routes/billsRoutes');
 const transactionRoutes    = require('./routes/transactionRoutes');
 const adminRoutes          = require('./routes/adminRoutes');
 const virtualNumberRoutes  = require('./routes/virtualNumberRoutes');
@@ -35,6 +37,7 @@ connectDB().then(() => {
     startAutoRefundJob();
     startSMMStatusJob();
     startPaymentReconcileJob();
+    startBillsReconcileJob();
 }).catch((err) => {
     console.error('DB connection failed:', err.message);
     process.exit(1);
@@ -43,10 +46,17 @@ connectDB().then(() => {
 
 
 const app = express();
+
+// Cloudflare + Render = two proxies in front of the app.
+// Do this together with turning OFF the Render Subdomain toggle.
 app.set('trust proxy', 2);
 
 app.use(cors({
-  origin: ['https://vconnecthub.com', 'https://www.vconnecthub.com']
+    origin: [
+        'https://vconnecthub.com',
+        'https://www.vconnecthub.com',
+        'http://localhost:5173'
+    ]
 }));
 app.use(helmet());
 
@@ -69,15 +79,17 @@ app.use(rateLimit({
     max: 500,
     skip: (req) =>
         req.path.startsWith('/api/wallet/webhook/') ||
+        req.path.startsWith('/api/bills/webhook/') ||
         req.path.startsWith('/api/numbers/check'),
     message: { message: 'Too many requests, please try again later' }
 }));
 
 
-
+// Webhooks need the RAW body for signature checks. These MUST come before express.json()
 app.use('/api/wallet/webhook/paystack', express.raw({ type: 'application/json' }));
 app.use('/api/wallet/webhook/korapay', express.raw({ type: 'application/json' }));
 app.use('/api/wallet/webhook/bachs', express.raw({ type: 'application/json' }));
+app.use('/api/bills/webhook/aidapay', express.raw({ type: 'application/json' }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -87,6 +99,7 @@ app.use('/api/admin/boost-orders', adminBoostOrderRoutes);
 
 app.use('/api/users', authRoutes);
 app.use('/api/wallet', walletRoutes);
+app.use('/api/bills', billsRoutes);
 app.use('/api/transactions', transactionRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/numbers', virtualNumberRoutes);
