@@ -22,6 +22,20 @@ const { getAllProviders, addProvider, updateProvider, setActiveProvider, deleteP
 
 const { getOverrides, upsertOverride, deleteOverride } = require('../controllers/priceOverrideController');
 
+const {
+    getBillPricing,
+    setDefaultMarkup,
+    setNetworkMarkup,
+    removeNetworkMarkup,
+    setPlanOverride,
+    removePlanOverride,
+    setProviderHidden,
+    setPackageHidden,
+    setCashbackShare,
+    getPricingLogs
+} = require('../controllers/billPricingController');
+const { listCatalogProviders, listCatalogPackages } = require('../controllers/billCatalogController');
+
 // Public — no admin middleware
 router.get('/public/maintenance', async (req, res) => {
     const SiteConfig = require('../models/SiteConfig');
@@ -61,5 +75,19 @@ router.delete('/providers/:id',         deleteProvider);
 router.get('/price-overrides',      getOverrides);
 router.post('/price-overrides',     upsertOverride);
 router.delete('/price-overrides/:id', deleteOverride);
+
+// Bill pricing (airtime & data)
+router.get('/bill-pricing',                               getBillPricing);
+router.put('/bill-pricing/default-markup',                setDefaultMarkup);
+router.put('/bill-pricing/network-markup',                setNetworkMarkup);
+router.delete('/bill-pricing/network-markup/:providerCode', removeNetworkMarkup);
+router.put('/bill-pricing/plan-override',                 setPlanOverride);
+router.delete('/bill-pricing/plan-override',              removePlanOverride);
+router.put('/bill-pricing/hidden-providers',              setProviderHidden);
+router.put('/bill-pricing/hidden-packages',               setPackageHidden);
+router.put('/bill-pricing/cashback-share',                setCashbackShare);
+router.get('/bill-catalog/providers/:type',      listCatalogProviders);
+router.get('/bill-catalog/packages/:providerCode', listCatalogPackages);
+router.get('/bill-pricing/logs', getPricingLogs);
 
 module.exports = router;

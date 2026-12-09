@@ -2,8 +2,13 @@ const crypto = require('crypto');
 const BillOrder = require('../models/BillOrder');
 const { debitWallet, creditWallet } = require('../services/walletService');
 const aida = require('../services/aidapayService');
+const {
+    getPricing,
+    sellPrice,
+    isProviderHidden,
+    isPackageHidden
+} = require('../services/billPricingService');
 
-const MARKUP = Number(process.env.BILLS_DATA_MARKUP || 0);
 const PHONE_RE = /^0[789][01]\d{8}$/;
 const newRef = () => `BILL-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
 const SLUGS = { airtime: 'airtime-topup', data: 'data-bundle-sme' };
@@ -33,31 +38,43 @@ const refundOrder = async (orderId, status, note) => {
 
 // ============================================================
 // CASHBACK (paid out of real profit, never on top of it)
-//   BILLS_CASHBACK_SHARE  share of profit given back (default 0.3 = 30%)
-//   BILLS_FEE_RATE        estimated wallet-funding fee (default 0.015 = 1.5%)
-//   BILLS_CASHBACK_CAP    max cashback per order in naira (default 50)
+//   Cashback share comes from the admin pricing page (cashbackShare).
+//   If it is empty, falls back to BILLS_CASHBACK_SHARE (default 0.3).
+//   BILLS_FEE_RATE      estimated wallet-funding fee (default 0.015 = 1.5%)
+//   BILLS_CASHBACK_CAP  max cashback per order in naira (default 50)
 // ============================================================
-const CASHBACK_SHARE = Number(process.env.BILLS_CASHBACK_SHARE ?? 0.3);
+const DEFAULT_SHARE = Number(process.env.BILLS_CASHBACK_SHARE ?? 0.3);
 const FEE_RATE = Number(process.env.BILLS_FEE_RATE ?? 0.015);
 const CASHBACK_CAP = Number(process.env.BILLS_CASHBACK_CAP ?? 50);
 
-const calcCashback = (order, txn) => {
+const calcCashback = (order, txn, share) => {
     const commission = Number(txn?.commission);
     if (!Number.isFinite(commission) || commission <= 0) return 0;
 
-    const markup = Number(order.amount) - Number(order.expectedCost);       // your data markup (0 for airtime)
-    const fee = Number(order.amount) * FEE_RATE;                            // estimated funding fee
+    const markup = Number(order.amount) - Number(order.expectedCost);   // your data markup (0 for airtime)
+    const fee = Number(order.amount) * FEE_RATE;                        // estimated funding fee
     const profit = commission + markup - fee;
     if (!(profit > 0)) return 0;
 
-    const raw = profit * CASHBACK_SHARE;
+    const raw = profit * share;
     return Math.min(Math.floor(raw * 100) / 100, CASHBACK_CAP);
 };
 
 // Pays cashback ONCE per order (claimed atomically before crediting)
 const payCashback = async (order, txn) => {
     try {
-        const amount = calcCashback(order, txn);
+        let share = DEFAULT_SHARE;
+        try {
+            const pricing = await getPricing();
+            if (pricing.cashbackShare !== null && pricing.cashbackShare !== undefined) {
+                share = Number(pricing.cashbackShare);
+            }
+        } catch (err) {
+            console.error('[bills] could not load cashback share, using default', err.message);
+        }
+        if (!Number.isFinite(share) || share <= 0) return 0;
+
+        const amount = calcCashback(order, txn, share);
         if (!(amount > 0)) return 0;
 
         const claimed = await BillOrder.findOneAndUpdate(
@@ -70,7 +87,7 @@ const payCashback = async (order, txn) => {
         try {
             await creditWallet(order.user, amount, `Cashback: ${order.description}`);
         } catch (err) {
-            // Undo the claim so it can be retried or fixed by hand
+            // Undo the claim so it can be fixed by hand
             await BillOrder.updateOne({ _id: order._id }, { $set: { cashbackPaid: false, cashback: 0 } });
             console.error('[bills] cashback credit failed', order.ref, err.message);
             return 0;
@@ -107,7 +124,7 @@ const markSuccessful = async (order, txn) => {
         { new: true }
     );
 
-    // Only the caller that actually flipped the order to successful gets here with a result.
+    // Only the caller that actually flipped the order to successful gets a result here.
     // No cashback if the price did not match what we expected.
     if (updated && priceOk) {
         await payCashback(updated, txn);
@@ -206,20 +223,25 @@ const handleError = (res, err) => {
 };
 
 // ============================================================
-// Lists for the frontend
+// Lists for the frontend (hidden networks and plans are removed here)
 // ============================================================
 const listProviders = async (req, res) => {
     try {
         const slug = SLUGS[req.params.type];
         if (!slug) return res.status(400).json({ message: 'Unknown type' });
 
-        const providers = await aida.getProviders(slug);
-        res.json(providers.map((p) => ({
-            name: p.provider_name,
-            code: p.provider_code,
-            min: p.min_amount,
-            max: p.max_amount
-        })));
+        const [providers, pricing] = await Promise.all([aida.getProviders(slug), getPricing()]);
+
+        res.json(
+            providers
+                .filter((p) => !isProviderHidden(pricing, p.provider_code))
+                .map((p) => ({
+                    name: p.provider_name,
+                    code: p.provider_code,
+                    min: p.min_amount,
+                    max: p.max_amount
+                }))
+        );
     } catch (err) {
         handleError(res, err);
     }
@@ -227,12 +249,29 @@ const listProviders = async (req, res) => {
 
 const listPackages = async (req, res) => {
     try {
-        const packages = await aida.getPackages(req.params.providerCode);
-        res.json(packages.map((p) => ({
-            name: p.package_name,
-            code: p.package_api_code,
-            price: Math.round((Number(p.package_amount) + MARKUP) * 100) / 100
-        })));
+        const { providerCode } = req.params;
+        const pricing = await getPricing();
+
+        if (isProviderHidden(pricing, providerCode)) return res.json([]);
+
+        const packages = await aida.getPackages(providerCode);
+        const out = [];
+
+        for (const p of packages) {
+            if (isPackageHidden(pricing, providerCode, p.package_api_code)) continue;
+            try {
+                out.push({
+                    name: p.package_name,
+                    code: p.package_api_code,
+                    price: sellPrice(pricing, providerCode, p.package_api_code, p.package_amount)
+                });
+            } catch (err) {
+                // Bad or missing cost from the provider: skip this one plan, keep the rest
+                console.error('[bills] skipping plan with invalid cost', providerCode, p.package_api_code);
+            }
+        }
+
+        res.json(out);
     } catch (err) {
         handleError(res, err);
     }
@@ -251,6 +290,11 @@ const buyAirtime = async (req, res) => {
         }
         if (!Number.isInteger(amt)) {
             return res.status(400).json({ message: 'Enter a valid amount' });
+        }
+
+        const pricing = await getPricing();
+        if (isProviderHidden(pricing, providerCode)) {
+            return res.status(400).json({ message: 'This network is not available right now' });
         }
 
         // Check the provider and limits on the server, never trust the frontend
@@ -283,19 +327,41 @@ const buyAirtime = async (req, res) => {
 
 const buyData = async (req, res) => {
     try {
-        const { providerCode, packageCode, recipient } = req.body;
+        const { providerCode, packageCode, recipient, expectedPrice } = req.body;
 
         if (!providerCode || !packageCode || !PHONE_RE.test(String(recipient || ''))) {
             return res.status(400).json({ message: 'Enter a valid phone number and choose a plan' });
         }
 
-        // The price comes from AidaPay, never from the frontend
+        const pricing = await getPricing();
+        if (isPackageHidden(pricing, providerCode, packageCode)) {
+            return res.status(400).json({ message: 'This plan is not available' });
+        }
+
+        // The cost comes from AidaPay and the price from YOUR rules. Never from the browser.
         const packages = await aida.getPackages(providerCode);
         const pkg = packages.find((p) => p.package_api_code === packageCode);
         if (!pkg) return res.status(400).json({ message: 'This plan is not available' });
 
-        const cost = Number(pkg.package_amount);
-        const price = Math.round((cost + MARKUP) * 100) / 100;
+        let cost;
+        let price;
+        try {
+            cost = Number(pkg.package_amount);
+            price = sellPrice(pricing, providerCode, packageCode, cost);
+        } catch (err) {
+            console.error('[bills] invalid plan cost', providerCode, packageCode);
+            return res.status(400).json({ message: 'This plan is not available' });
+        }
+
+        // If the price changed since the user saw it, ask them to confirm the new one
+        if (expectedPrice !== undefined && expectedPrice !== null) {
+            if (Math.abs(Number(expectedPrice) - price) > 0.01) {
+                return res.status(409).json({
+                    message: 'The price of this plan has changed. Please review and try again.',
+                    price
+                });
+            }
+        }
 
         const order = await runPurchase({
             userId: req.user._id,
